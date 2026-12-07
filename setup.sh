@@ -4,12 +4,13 @@
 #   2. apply our HP-110 port patch
 #   3. fetch + stage the HP "110" driver DLLs
 #   4. build (libtudor + tudor_cli) with import debugging on
+#   6. install system fprintd plugin (./install-fprintd.sh)
 #
 # Build deps (Debian/Ubuntu):
 #   sudo apt install -y build-essential meson ninja-build pkg-config \
 #       libglib2.0-dev libgusb-dev libudev-dev libssl-dev libusb-1.0-0-dev \
 #       libjson-glib-dev libcap-dev libseccomp-dev libdbus-1-dev \
-#       libfprint-2-tod-dev innoextract
+#       libfprint-2-tod-dev p7zip-full
 
 REPO_DIR="$(cd "$(dirname "$0")" && pwd)"
 WORK="$REPO_DIR/work"
@@ -31,5 +32,6 @@ rm -rf build
 meson setup build -DDBGIMPORT=true
 ninja -C build
 echo
-echo "Built: $SYNA/build/cli/tudor_cli"
-echo "Run:   sudo bash $REPO_DIR/scripts/syna-cli.sh"
+echo "Built: $SYNA/build/cli/tudor_cli and $SYNA/build/libfprint-tod/libtudor_tod.so"
+echo "Test CLI:       sudo bash $REPO_DIR/scripts/syna-cli.sh"
+echo "Install fprintd: $REPO_DIR/install-fprintd.sh"

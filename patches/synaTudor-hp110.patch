@@ -1,27 +1,123 @@
 diff --git a/libfprint-tod/60-tudor-libfprint-tod.rules b/libfprint-tod/60-tudor-libfprint-tod.rules
-index 2ee7b8e..ca8bd5d 100644
+index 2ee7b8e..0de4ae6 100644
 --- a/libfprint-tod/60-tudor-libfprint-tod.rules
 +++ b/libfprint-tod/60-tudor-libfprint-tod.rules
-@@ -1,2 +1,4 @@
+@@ -1,2 +1,6 @@
  SUBSYSTEM=="usb", ATTRS{idVendor}=="06cb", ATTRS{idProduct}=="00be", ATTRS{dev}=="*", TEST=="power/control", ATTR{power/control}="auto", MODE="0660", GROUP="plugdev"
 -SUBSYSTEM=="usb", ATTRS{idVendor}=="06cb", ATTRS{idProduct}=="00be", ENV{LIBFPRINT_DRIVER}="Tudor TOD"
 \ No newline at end of file
 +SUBSYSTEM=="usb", ATTRS{idVendor}=="06cb", ATTRS{idProduct}=="00be", ENV{LIBFPRINT_DRIVER}="Tudor TOD"
-+SUBSYSTEM=="usb", ATTRS{idVendor}=="06cb", ATTRS{idProduct}=="00f0", ATTRS{dev}=="*", TEST=="power/control", ATTR{power/control}="auto", MODE="0660", GROUP="plugdev"
++SUBSYSTEM=="usb", ATTRS{idVendor}=="06cb", ATTRS{idProduct}=="00e9", ATTRS{dev}=="*", TEST=="power/control", ATTR{power/control}="on", MODE="0660", GROUP="plugdev"
++SUBSYSTEM=="usb", ATTRS{idVendor}=="06cb", ATTRS{idProduct}=="00e9", ENV{LIBFPRINT_DRIVER}="Tudor TOD"
++SUBSYSTEM=="usb", ATTRS{idVendor}=="06cb", ATTRS{idProduct}=="00f0", ATTRS{dev}=="*", TEST=="power/control", ATTR{power/control}="on", MODE="0660", GROUP="plugdev"
 +SUBSYSTEM=="usb", ATTRS{idVendor}=="06cb", ATTRS{idProduct}=="00f0", ENV{LIBFPRINT_DRIVER}="Tudor TOD"
+diff --git a/libfprint-tod/meson.build b/libfprint-tod/meson.build
+index 9e68c30..25741e7 100644
+--- a/libfprint-tod/meson.build
++++ b/libfprint-tod/meson.build
+@@ -25,5 +25,5 @@ tudor_tod = shared_module('tudor_tod',
+ )
+ 
+ install_data('60-tudor-libfprint-tod.rules',
+-    install_dir: udev_dep.get_variable(pkgconfig: 'udevdir'),
++    install_dir: udev_dep.get_variable(pkgconfig: 'udevdir') / 'rules.d',
+ )
 \ No newline at end of file
+diff --git a/libfprint-tod/src/data.c b/libfprint-tod/src/data.c
+index 7eb97f5..cd410cb 100644
+--- a/libfprint-tod/src/data.c
++++ b/libfprint-tod/src/data.c
+@@ -140,7 +140,7 @@ void load_record(FpiDeviceTudor *tdev, TudorRecord *rec, GAsyncReadyCallback cb,
+         .guid = rec->guid,
+         .finger = rec->finger
+     };
+-    memcpy(tdev->send_msg->add_record.record_data, rec_data, rec_size);
++    if(rec_size > 0) memcpy(tdev->send_msg->add_record.record_data, rec_data, rec_size);
+ 
+     send_acked_ipc_msg(tdev, tdev->send_msg, load_rec_acked_cb, task);
+ }
+@@ -239,7 +239,7 @@ static void delete_acked_cb(GObject *src_obj, GAsyncResult *res, gpointer user_d
+     GError *error = NULL;
+     IPCMessageBuf *msg = g_task_propagate_pointer(task, &error);
+     if(!msg) {
+-        fpi_device_clear_storage_complete(FP_DEVICE(tdev), error);
++        fpi_device_delete_complete(FP_DEVICE(tdev), error);
+         g_slice_free(struct delete_params, params);
+         return;
+     }
 diff --git a/libfprint-tod/src/device.c b/libfprint-tod/src/device.c
-index fbe7010..8955e19 100644
+index fbe7010..dfb5509 100644
 --- a/libfprint-tod/src/device.c
 +++ b/libfprint-tod/src/device.c
-@@ -14,6 +14,7 @@ GType fpi_tod_shared_driver_get_type() {
+@@ -14,6 +14,8 @@ GType fpi_tod_shared_driver_get_type() {
  
  static FpIdEntry tudor_ids[] = {
      { .vid = 0x06cb, .pid = 0x00be },
++    { .vid = 0x06cb, .pid = 0x00e9 }, // HP EliteBook x360 1030 G7 (Synaptics FS7604, "110" driver)
 +    { .vid = 0x06cb, .pid = 0x00f0 }, // HP EliteBook 840/845 G8 (Synaptics FS7605, "110" driver)
  //  { .vid = 0x06cb, .pid = 0x00bd }, //TODO Check if it's also supported
      { 0 }
  };
+diff --git a/libfprint-tod/src/open.c b/libfprint-tod/src/open.c
+index 4ea8224..8b4426d 100644
+--- a/libfprint-tod/src/open.c
++++ b/libfprint-tod/src/open.c
+@@ -1,3 +1,5 @@
++#include <errno.h>
++#include <fcntl.h>
+ #include <sys/socket.h>
+ #include <libusb.h>
+ #include <gusb.h>
+@@ -192,29 +194,15 @@ static void init_host_proc(FpiDeviceTudor *tdev, GTask *task, GUsbDevice *usb_de
+ 
+     //Open the USB device to get its FD
+     if(tdev->usb_fd < 0) {
+-        if(!g_usb_device_open(usb_dev, &error)) {
++        char usb_path[64];
++        snprintf(usb_path, sizeof(usb_path), "/dev/bus/usb/%03u/%03u",
++                 g_usb_device_get_bus(usb_dev), g_usb_device_get_address(usb_dev));
++        tdev->usb_fd = open(usb_path, O_RDWR | O_CLOEXEC);
++        if(tdev->usb_fd < 0) {
++            int err = errno;
+             dispose_dev(tdev);
+-            g_task_return_error(task, error);
+-            g_object_unref(task);
+-            return;
+-        }
+-
+-        //Get the USB device's private data 
+-#if G_USB_CHECK_VERSION(0, 4, 0)
+-        //0.4+ uses the glib private class data mechanism
+-        void **dev_priv = (void**) g_type_instance_get_private(&usb_dev->parent_instance.g_type_instance, G_USB_TYPE_DEVICE);
+-#else
+-        void **dev_priv = usb_dev->priv;
+-#endif
+-
+-        //Get the FD using cursed offset magic
+-        libusb_device_handle *dev_handle = (libusb_device_handle*) (dev_priv[3]); //(GUsbDevicePrivate*)->handle
+-        int dev_fd = ((int*) dev_handle)[10 + 2 + 4 + 2 + 1 + 1]; //(struct linux_device_handle_priv*)->fd
+-        g_assert_no_errno(tdev->usb_fd = dup(dev_fd));
+-
+-        if(!g_usb_device_close(usb_dev, &error)) {
+-            dispose_dev(tdev);
+-            g_task_return_error(task, error);
++            g_task_return_error(task, fpi_device_error_new_msg(FP_DEVICE_ERROR_GENERAL,
++                "Failed to open USB device '%s': %s", usb_path, g_strerror(err)));
+             g_object_unref(task);
+             return;
+         }
+@@ -396,9 +384,9 @@ void close_device(FpiDeviceTudor *tdev, bool orphan_host, GAsyncReadyCallback ca
+     tdev->close_task = task;
+ 
+     if(orphan_host) {
+-        //Clear the host prints, then orphan
++        //Clear the host prints cache, then orphan
+         tdev->send_msg->size = sizeof(enum ipc_msg_type);
+-        tdev->send_msg->type = IPC_MSG_CLEAR_RECORDS;
++        tdev->send_msg->type = IPC_MSG_CLEAR_HOST_RECORDS;
+         send_acked_ipc_msg(tdev, tdev->send_msg, orphan_clear_acked_cb, NULL);
+     } else shutdown_host(tdev);
+ }
 diff --git a/libtudor/download_driver.sh b/libtudor/download_driver.sh
 index 4450786..3a18f84 100644
 --- a/libtudor/download_driver.sh
@@ -61,6 +157,18 @@ index 4450786..3a18f84 100644
 \ No newline at end of file
 +cp "$HP/synaFpAdapter110.dll"  "$OUT_DIR/synaFpAdapter104.dll"
 +cp "$HP/synaWudfBioUsb110.dll" "$OUT_DIR/synaWudfBioUsb104.dll"
+diff --git a/libtudor/inc/tudor/tudor.h b/libtudor/inc/tudor/tudor.h
+index 56b532c..62df613 100644
+--- a/libtudor/inc/tudor/tudor.h
++++ b/libtudor/inc/tudor/tudor.h
+@@ -95,6 +95,7 @@ bool tudor_open(struct tudor_device *device, libusb_device_handle *usb_dev, stru
+ bool tudor_close(struct tudor_device *device);
+ 
+ int tudor_wipe_records(struct tudor_device *device, RECGUID *guid, enum tudor_finger finger);
++int tudor_wipe_host_records(struct tudor_device *device, RECGUID *guid, enum tudor_finger finger);
+ bool tudor_add_record(struct tudor_device *device, RECGUID guid, enum tudor_finger finger, const void *data, size_t data_size);
+ 
+ bool tudor_enroll_start(struct tudor_device *device, RECGUID guid, enum tudor_finger finger);
 diff --git a/libtudor/meson.build b/libtudor/meson.build
 index 37b076a..b7cee30 100644
 --- a/libtudor/meson.build
@@ -74,11 +182,309 @@ index 37b076a..b7cee30 100644
  
      'src/winapi/crypt/rsa_aes.c',
      'src/winapi/crypt/evp_digest.c',
+diff --git a/libtudor/src/tudor/device.c b/libtudor/src/tudor/device.c
+index 48f4352..bd3d290 100644
+--- a/libtudor/src/tudor/device.c
++++ b/libtudor/src/tudor/device.c
+@@ -95,27 +95,58 @@ bool tudor_open(struct tudor_device *device, libusb_device_handle *usb_dev, stru
+     //Initialize the pipeline
+     winmodule_set_cur(&tudor_adapter_dll->module);
+ 
++    WINBIO_STORAGE_INTERFACE *storage_if = tudor_vendor_storage_adapter ? tudor_vendor_storage_adapter : tudor_storage_adapter;
++
+     log_debug("Initializing WINBIO pipeline...");
+     device->pipeline = (WINBIO_PIPELINE*) malloc(sizeof(WINBIO_PIPELINE));
+     if(!device->pipeline) { perror("Error allocating WINBIO pipeline"); abort(); }
+     *device->pipeline = (WINBIO_PIPELINE) {0};
+     device->pipeline->EngineInterface = tudor_engine_adapter;
+     device->pipeline->SensorInterface = tudor_sensor_adapter;
+-    device->pipeline->StorageInterface = tudor_storage_adapter;
++    device->pipeline->StorageInterface = storage_if;
+     device->pipeline->SensorHandle = device->winbio_file = winio_create_file(device, true, NULL, NULL, (winio_devctrl_fnc*) tudor_devctrl, (winio_cancel_fnc*) tudor_cancel, (winio_cleanup_fnc*) tudor_cleanup, NULL);
+     device->pipeline->EngineHandle = INVALID_HANDLE_VALUE;
+     device->pipeline->StorageHandle = INVALID_HANDLE_VALUE;
+-    device->pipeline->StorageContext = device;
++    device->pipeline->StorageContext = tudor_vendor_storage_adapter ? NULL : device;
+ 
+     log_debug("Attaching interfaces to pipeline...");
+     WINBIO_CALL_PIPELINE(tudor_sensor_adapter->Attach, device->pipeline);
+     WINBIO_CALL_PIPELINE(tudor_engine_adapter->Attach, device->pipeline);
+-    WINBIO_CALL_PIPELINE(tudor_storage_adapter->Attach, device->pipeline);
++    WINBIO_CALL_PIPELINE(storage_if->Attach, device->pipeline);
+ 
+     log_debug("Initializing pipeline interfaces...");
+     WINBIO_CALL_PIPELINE(tudor_sensor_adapter->PipelineInit, device->pipeline);
+     WINBIO_CALL_PIPELINE(tudor_engine_adapter->PipelineInit, device->pipeline);
+-    WINBIO_CALL_PIPELINE(tudor_storage_adapter->PipelineInit, device->pipeline);
++    WINBIO_CALL_PIPELINE(storage_if->PipelineInit, device->pipeline);
++
++    if(tudor_vendor_storage_adapter && storage_if->OpenDatabase) {
++        GUID db_guid = DEFINE_GUID(6e9d4c5a, 55b4, 4c52, 90b7, ddaddaae4c86);
++        char16_t *db_path = winstr_from_str("C:\\Windows\\System32\\WinBioDatabase\\synaTudor.DAT");
++        char16_t *db_conn = winstr_from_str("synaTudor");
++
++        hres = storage_if->OpenDatabase(device->pipeline, &db_guid, db_path, db_conn);
++        log_info("Vendor OpenDatabase returned 0x%x (StorageHandle=%p)", hres, device->pipeline->StorageHandle);
++        if(hres != ERROR_SUCCESS && storage_if->CreateDatabase) {
++            GUID fmt_guid = {0};
++            WINBIO_VERSION fmt_ver = {0};
++            if(storage_if->GetDataFormat) {
++                storage_if->GetDataFormat(device->pipeline, &fmt_guid, &fmt_ver);
++            }
++            HRESULT chres = storage_if->CreateDatabase(device->pipeline, &db_guid, WINBIO_TYPE_FINGERPRINT, &fmt_guid, db_path, db_conn, 0, 0);
++            log_info("Vendor CreateDatabase returned 0x%x", chres);
++            if(chres == ERROR_SUCCESS) {
++                hres = storage_if->OpenDatabase(device->pipeline, &db_guid, db_path, db_conn);
++                log_info("Vendor OpenDatabase (retry) returned 0x%x (StorageHandle=%p)", hres, device->pipeline->StorageHandle);
++            }
++        }
++        free(db_path);
++        free(db_conn);
++
++        if(hres != ERROR_SUCCESS) {
++            log_error("Vendor OpenDatabase failed: 0x%x!", hres);
++            return false;
++        }
++    }
+ 
+     //Reset the sensor
+     log_debug("Resetting sensor...");
+@@ -125,7 +156,7 @@ bool tudor_open(struct tudor_device *device, libusb_device_handle *usb_dev, stru
+     log_debug("Activating pipeline...");
+     WINBIO_CALL_PIPELINE(tudor_sensor_adapter->Activate, device->pipeline);
+     WINBIO_CALL_PIPELINE(tudor_engine_adapter->Activate, device->pipeline);
+-    WINBIO_CALL_PIPELINE(tudor_storage_adapter->Activate, device->pipeline);
++    WINBIO_CALL_PIPELINE(storage_if->Activate, device->pipeline);
+ 
+     //Check the sensor status
+     log_debug("Checking sensor status...");
+@@ -144,22 +175,30 @@ bool tudor_close(struct tudor_device *device) {
+ 
+     winmodule_set_cur(&tudor_adapter_dll->module);
+ 
++    WINBIO_STORAGE_INTERFACE *storage_if = device->pipeline->StorageInterface;
++
+     //Deactivate the pipeline
+     log_debug("Deactivating pipeline...");
+     WINBIO_CALL_PIPELINE(tudor_sensor_adapter->Deactivate, device->pipeline);
+     WINBIO_CALL_PIPELINE(tudor_engine_adapter->Deactivate, device->pipeline);
+-    WINBIO_CALL_PIPELINE(tudor_storage_adapter->Deactivate, device->pipeline);
++    WINBIO_CALL_PIPELINE(storage_if->Deactivate, device->pipeline);
++
++    if(tudor_vendor_storage_adapter && storage_if->CloseDatabase) {
++        if((hres = storage_if->CloseDatabase(device->pipeline)) != ERROR_SUCCESS) {
++            log_warn("Vendor CloseDatabase returned 0x%x", hres);
++        }
++    }
+ 
+     //Uninitialize the pipeline
+     log_debug("Uninitializing pipeline interfaces...");
+     WINBIO_CALL_PIPELINE(tudor_sensor_adapter->PipelineCleanup, device->pipeline);
+     WINBIO_CALL_PIPELINE(tudor_engine_adapter->PipelineCleanup, device->pipeline);
+-    WINBIO_CALL_PIPELINE(tudor_storage_adapter->PipelineCleanup, device->pipeline);
++    WINBIO_CALL_PIPELINE(storage_if->PipelineCleanup, device->pipeline);
+ 
+     log_debug("Detaching interfaces from pipeline...");
+     WINBIO_CALL_PIPELINE(tudor_sensor_adapter->Detach, device->pipeline);
+     WINBIO_CALL_PIPELINE(tudor_engine_adapter->Detach, device->pipeline);
+-    WINBIO_CALL_PIPELINE(tudor_storage_adapter->Detach, device->pipeline);
++    WINBIO_CALL_PIPELINE(storage_if->Detach, device->pipeline);
+     free(device->pipeline);
+ 
+     winhandle_destroy(device->winbio_file);
+@@ -199,7 +238,9 @@ bool tudor_enroll_start(struct tudor_device *device, RECGUID guid, enum tudor_fi
+     //Follow https://docs.microsoft.com/en-us/windows/win32/secbiomet/adapter-workflow - WinBioEnrollBegin
+     WINBIO_CALL_PIPELINE(tudor_sensor_adapter->ClearContext, device->pipeline);
+     WINBIO_CALL_PIPELINE(tudor_engine_adapter->ClearContext, device->pipeline);
+-    WINBIO_CALL_PIPELINE(tudor_storage_adapter->ClearContext, device->pipeline);
++    if(!tudor_vendor_storage_adapter) {
++        WINBIO_CALL_PIPELINE(tudor_storage_adapter->ClearContext, device->pipeline);
++    }
+     WINBIO_CALL_PIPELINE(tudor_engine_adapter->CreateEnrollment, device->pipeline);
+     WINBIO_CALL_PIPELINE(tudor_engine_adapter->SetEnrollmentParameters, device->pipeline, &(WINBIO_EXTENDED_ENROLLMENT_PARAMETERS) {
+         .Size = sizeof(WINBIO_EXTENDED_ENROLLMENT_PARAMETERS),
+@@ -304,6 +345,11 @@ bool tudor_enroll_commit(struct tudor_device *device, bool *is_duplicate) {
+         return false;
+     }
+ 
++    if(tudor_vendor_storage_adapter) {
++        static const uint8_t vendor_marker[1] = { 1 };
++        tudor_add_record(device, device->enroll_guid, device->enroll_finger, vendor_marker, sizeof(vendor_marker));
++    }
++
+     device->enrolling = false;
+     return true;
+ }
+diff --git a/libtudor/src/tudor/driver.c b/libtudor/src/tudor/driver.c
+index 5b86fb1..6ac29c1 100644
+--- a/libtudor/src/tudor/driver.c
++++ b/libtudor/src/tudor/driver.c
+@@ -42,6 +42,7 @@ typedef BOOL __winfnc (*api_DllMain)(HANDLE hinstDLL, int fdwReason, void *lpRes
+ struct windrv_dll *tudor_adapter_dll, *tudor_driver_dll;
+ WINBIO_SENSOR_INTERFACE *tudor_sensor_adapter;
+ WINBIO_ENGINE_INTERFACE *tudor_engine_adapter;
++WINBIO_STORAGE_INTERFACE *tudor_vendor_storage_adapter = NULL;
+ 
+ static DRIVER_OBJECT umdf_driver;
+ struct winwdf_driver *tudor_wdf_driver;
+@@ -135,6 +136,21 @@ bool tudor_init() {
+         return false;
+     }
+ 
++    tudor_vendor_storage_adapter = NULL;
++    api_WbioQueryStorageInterface query_storage = (api_WbioQueryStorageInterface) find_dll_export(&tudor_adapter_dll->image, "WbioQueryStorageInterface");
++    if(query_storage) {
++        WINBIO_STORAGE_INTERFACE *vendor_storage = NULL;
++        if((hres = query_storage(&vendor_storage)) == 0 && vendor_storage) {
++            tudor_vendor_storage_adapter = vendor_storage;
++            log_info("Queried vendor storage interface v%u.%u (size=0x%lx)",
++                     (unsigned) vendor_storage->Version.MajorVersion,
++                     (unsigned) vendor_storage->Version.MinorVersion,
++                     (unsigned long) vendor_storage->Size);
++        } else {
++            log_warn("WbioQueryStorageInterface failed (0x%x), falling back to host storage adapter", hres);
++        }
++    }
++
+     return true;
+ }
+ 
+@@ -169,6 +185,10 @@ bool tudor_shutdown() {
+     //Destroy driver DLLs
+     for(int i = 0; i < NUM_WINDRV_DLLS; i++) destroy_dll(&tudor_windrv_dlls[i].image);
+ 
++    tudor_sensor_adapter = NULL;
++    tudor_engine_adapter = NULL;
++    tudor_vendor_storage_adapter = NULL;
++
+     //Unregister dummy modules
+     winmodule_unregister(&ntdll_module);
+ 
+diff --git a/libtudor/src/tudor/internal.h b/libtudor/src/tudor/internal.h
+index 540366d..f176e40 100644
+--- a/libtudor/src/tudor/internal.h
++++ b/libtudor/src/tudor/internal.h
+@@ -60,6 +60,7 @@ extern struct winwdf_driver *tudor_wdf_driver;
+ extern WINBIO_SENSOR_INTERFACE *tudor_sensor_adapter;
+ extern WINBIO_ENGINE_INTERFACE *tudor_engine_adapter;
+ extern WINBIO_STORAGE_INTERFACE *tudor_storage_adapter;
++extern WINBIO_STORAGE_INTERFACE *tudor_vendor_storage_adapter;
+ 
+ bool tudor_reg_handler(void *ctx, void *ctx_obj, const char *key_name, const char *val_name, bool is_write, void *buf, size_t *buf_size, enum winreg_val_type *val_type);
+ 
+diff --git a/libtudor/src/tudor/storage.c b/libtudor/src/tudor/storage.c
+index d1a0827..7c40375 100644
+--- a/libtudor/src/tudor/storage.c
++++ b/libtudor/src/tudor/storage.c
+@@ -1,5 +1,30 @@
+ #include "internal.h"
+ 
++int tudor_wipe_host_records(struct tudor_device *device, RECGUID *guid, enum tudor_finger finger) {
++    cant_fail_ret(pthread_mutex_lock(&device->records_lock));
++
++    int num_deleted = 0;
++    for(struct tudor_record *rec = device->records_head, *nrec = rec ? rec->next : NULL; rec; rec = nrec, nrec = rec ? rec->next : NULL) {
++        if(
++            (guid == NULL || memcmp(&rec->identity->TemplateGuid, guid, sizeof(GUID)) == 0) &&
++            (finger == TUDOR_FINGER_ANY || rec->finger == finger)
++        ) {
++            if(rec->prev) rec->prev->next = rec->next;
++            else device->records_head = rec->next;
++            if(rec->next) rec->next->prev = rec->prev;
++            free(rec->identity);
++            free(rec->data);
++            free(rec);
++
++            device->result_records_head = device->result_records_cursor = NULL;
++            num_deleted++;
++        }
++    }
++
++    cant_fail_ret(pthread_mutex_unlock(&device->records_lock));
++    return num_deleted;
++}
++
+ int tudor_wipe_records(struct tudor_device *device, RECGUID *guid, enum tudor_finger finger) {
+     cant_fail_ret(pthread_mutex_lock(&device->records_lock));
+ 
+@@ -10,10 +35,19 @@ int tudor_wipe_records(struct tudor_device *device, RECGUID *guid, enum tudor_fi
+             (guid == NULL || memcmp(&rec->identity->TemplateGuid, guid, sizeof(GUID)) == 0) && 
+             (finger == TUDOR_FINGER_ANY || rec->finger == finger)
+         ) {
++            if(tudor_vendor_storage_adapter && device->pipeline && tudor_vendor_storage_adapter->DeleteRecord) {
++                winmodule_set_cur(&tudor_adapter_dll->module);
++                HRESULT hres = tudor_vendor_storage_adapter->DeleteRecord(device->pipeline, rec->identity, (UCHAR) rec->finger);
++                if(hres != ERROR_SUCCESS) {
++                    log_warn("Vendor DeleteRecord failed: 0x%x", hres);
++                }
++            }
++
+             //Remove from record list
+             if(rec->prev) rec->prev->next = rec->next;
+             else device->records_head = rec->next;
+             if(rec->next) rec->next->prev = rec->prev;
++            free(rec->identity);
+             free(rec->data);
+             free(rec);
+ 
+@@ -22,6 +56,52 @@ int tudor_wipe_records(struct tudor_device *device, RECGUID *guid, enum tudor_fi
+         }
+     }
+ 
++    if(num_deleted == 0 && guid != NULL && tudor_vendor_storage_adapter && device->pipeline && tudor_vendor_storage_adapter->DeleteRecord) {
++        winmodule_set_cur(&tudor_adapter_dll->module);
++        WINBIO_IDENTITY ident = { .Type = WINBIO_ID_TYPE_GUID };
++        ident.TemplateGuid = *(GUID*) (void*) guid;
++        UCHAR subfactor = (finger == TUDOR_FINGER_ANY) ? WINBIO_SUBTYPE_ANY : (UCHAR) finger;
++        HRESULT hres = tudor_vendor_storage_adapter->DeleteRecord(device->pipeline, &ident, subfactor);
++        if(hres == ERROR_SUCCESS) {
++            num_deleted = 1;
++        } else {
++            log_warn("Vendor DeleteRecord (uncached) failed: 0x%x", hres);
++        }
++    }
++
++    if(num_deleted == 0 && guid == NULL && finger == TUDOR_FINGER_ANY && tudor_vendor_storage_adapter && device->pipeline) {
++        winmodule_set_cur(&tudor_adapter_dll->module);
++        if(tudor_vendor_storage_adapter->EraseDatabase) {
++            GUID db_guid = DEFINE_GUID(6e9d4c5a, 55b4, 4c52, 90b7, ddaddaae4c86);
++            char16_t *db_path = winstr_from_str("C:\\Windows\\System32\\WinBioDatabase\\synaTudor.DAT");
++            char16_t *db_conn = winstr_from_str("synaTudor");
++            HRESULT hres = tudor_vendor_storage_adapter->EraseDatabase(device->pipeline, &db_guid, db_path, db_conn);
++            log_info("Vendor EraseDatabase returned 0x%x (StorageHandle=%p)", hres, device->pipeline->StorageHandle);
++
++            HRESULT chres = E_NOTIMPL;
++            if(tudor_vendor_storage_adapter->CreateDatabase) {
++                GUID fmt_guid = {0};
++                WINBIO_VERSION fmt_ver = {0};
++                if(tudor_vendor_storage_adapter->GetDataFormat) {
++                    tudor_vendor_storage_adapter->GetDataFormat(device->pipeline, &fmt_guid, &fmt_ver);
++                }
++                chres = tudor_vendor_storage_adapter->CreateDatabase(device->pipeline, &db_guid, WINBIO_TYPE_FINGERPRINT, &fmt_guid, db_path, db_conn, 0, 0);
++                log_info("Vendor CreateDatabase returned 0x%x (StorageHandle=%p)", chres, device->pipeline->StorageHandle);
++            }
++            if(chres != ERROR_SUCCESS && tudor_vendor_storage_adapter->OpenDatabase) {
++                HRESULT ohres = tudor_vendor_storage_adapter->OpenDatabase(device->pipeline, &db_guid, db_path, db_conn);
++                log_info("Vendor OpenDatabase returned 0x%x (StorageHandle=%p)", ohres, device->pipeline->StorageHandle);
++            }
++
++            free(db_path);
++            free(db_conn);
++        } else if(tudor_vendor_storage_adapter->DeleteRecord) {
++            WINBIO_IDENTITY wildcard = { .Type = WINBIO_ID_TYPE_WILDCARD };
++            HRESULT hres = tudor_vendor_storage_adapter->DeleteRecord(device->pipeline, &wildcard, WINBIO_SUBTYPE_ANY);
++            log_info("Vendor wildcard DeleteRecord returned 0x%x", hres);
++        }
++    }
++
+     cant_fail_ret(pthread_mutex_unlock(&device->records_lock));
+     return num_deleted;
+ }
 diff --git a/libtudor/src/winapi/crypt/crypt.c b/libtudor/src/winapi/crypt/crypt.c
-index b842dc4..8e7ad0d 100644
+index b842dc4..4e70f6b 100644
 --- a/libtudor/src/winapi/crypt/crypt.c
 +++ b/libtudor/src/winapi/crypt/crypt.c
-@@ -1,5 +1,7 @@
+@@ -1,9 +1,12 @@
  #include <openssl/ecdsa.h>
  #include <openssl/rand.h>
 +#include <openssl/evp.h>
@@ -86,7 +492,29 @@ index b842dc4..8e7ad0d 100644
  #include "crypt.h"
  
  __winfnc BOOL CryptAcquireContextA(struct crypt_provider **prov, const char *cont_name, const char *prov_name, DWORD prov_type, DWORD flags) {
-@@ -33,6 +35,9 @@ __winfnc BOOL CryptImportKey(struct crypt_provider *prov, const BLOBHEADER *data
+     switch(prov_type) {
++        case PROV_RSA_FULL:
+         case PROV_RSA_AES: *prov = &crypt_prov_rsa_aes; return TRUE;
+         default: {
+             log_warn("CryptAcquireContextA | Couldn't find provider for container '%s' provider '%s' provider type 0x%x flags 0x%x", cont_name, prov_name, prov_type, flags);
+@@ -13,6 +16,16 @@ __winfnc BOOL CryptAcquireContextA(struct crypt_provider **prov, const char *con
+ }
+ WINAPI(CryptAcquireContextA)
+ 
++__winfnc BOOL CryptAcquireContextW(struct crypt_provider **prov, const char16_t *cont_name, const char16_t *prov_name, DWORD prov_type, DWORD flags) {
++    char *cont_a = cont_name ? winstr_to_str(cont_name) : NULL;
++    char *prov_a = prov_name ? winstr_to_str(prov_name) : NULL;
++    BOOL ret = CryptAcquireContextA(prov, cont_a, prov_a, prov_type, flags);
++    free(cont_a);
++    free(prov_a);
++    return ret;
++}
++WINAPI(CryptAcquireContextW)
++
+ __winfnc BOOL CryptReleaseContext(struct crypt_provider *prov, DWORD flags) {
+     return TRUE;
+ }
+@@ -33,6 +46,9 @@ __winfnc BOOL CryptImportKey(struct crypt_provider *prov, const BLOBHEADER *data
      if(!key) { winerr_set_errno(); return FALSE; }
      key->prov = prov;
      key->key_data = NULL;
@@ -96,7 +524,7 @@ index b842dc4..8e7ad0d 100644
  
      if(data->bType == type_PLAINTEXTKEYBLOB) {
          //Copy plaintext data
-@@ -73,6 +78,106 @@ __winfnc BOOL CryptDestroyKey(struct crypt_key *key) {
+@@ -73,6 +89,106 @@ __winfnc BOOL CryptDestroyKey(struct crypt_key *key) {
  }
  WINAPI(CryptDestroyKey)
  
@@ -389,6 +817,71 @@ index cb57daf..3a73487 100644
      char *cname = winstr_to_str(name);
      struct winmodule *module = (struct winmodule*) winmodule_find(cname);
      free(cname);
+diff --git a/libtudor/src/winapi/time.c b/libtudor/src/winapi/time.c
+index 211406e..32b833d 100644
+--- a/libtudor/src/winapi/time.c
++++ b/libtudor/src/winapi/time.c
+@@ -8,6 +8,60 @@ typedef struct {
+     DWORD dwLowDateTime, dwHighDateTime;
+ } FILETIME;
+ 
++typedef struct {
++    uint16_t wYear;
++    uint16_t wMonth;
++    uint16_t wDayOfWeek;
++    uint16_t wDay;
++    uint16_t wHour;
++    uint16_t wMinute;
++    uint16_t wSecond;
++    uint16_t wMilliseconds;
++} SYSTEMTIME;
++
++static void fill_systemtime(SYSTEMTIME *st, bool local) {
++    struct timeval tv;
++    struct tm tm_val;
++    assert(gettimeofday(&tv, NULL) == 0);
++    time_t secs = tv.tv_sec;
++    if(local) {
++        localtime_r(&secs, &tm_val);
++    } else {
++        gmtime_r(&secs, &tm_val);
++    }
++    st->wYear = (uint16_t) (tm_val.tm_year + 1900);
++    st->wMonth = (uint16_t) (tm_val.tm_mon + 1);
++    st->wDayOfWeek = (uint16_t) tm_val.tm_wday;
++    st->wDay = (uint16_t) tm_val.tm_mday;
++    st->wHour = (uint16_t) tm_val.tm_hour;
++    st->wMinute = (uint16_t) tm_val.tm_min;
++    st->wSecond = (uint16_t) tm_val.tm_sec;
++    st->wMilliseconds = (uint16_t) (tv.tv_usec / 1000);
++}
++
++__winfnc void GetLocalTime(SYSTEMTIME *lpSystemTime) {
++    fill_systemtime(lpSystemTime, true);
++}
++WINAPI(GetLocalTime)
++
++__winfnc void GetSystemTime(SYSTEMTIME *lpSystemTime) {
++    fill_systemtime(lpSystemTime, false);
++}
++WINAPI(GetSystemTime)
++
++__winfnc BOOL QueryPerformanceFrequency(uint64_t *lpFrequency) {
++    *lpFrequency = 1000000000lu;
++    return TRUE;
++}
++WINAPI(QueryPerformanceFrequency)
++
++__winfnc uint64_t GetTickCount64(void) {
++    struct timespec ts;
++    assert(clock_gettime(CLOCK_MONOTONIC, &ts) == 0);
++    return (uint64_t) ts.tv_sec * 1000lu + (uint64_t) (ts.tv_nsec / 1000000lu);
++}
++WINAPI(GetTickCount64)
++
+ __winfnc BOOL QueryPerformanceCounter(uint64_t *counter) {
+     struct timespec time;
+     if(clock_gettime(CLOCK_MONOTONIC, &time) != 0) {
 diff --git a/libtudor/src/winapi/user32.c b/libtudor/src/winapi/user32.c
 new file mode 100644
 index 0000000..d299b13
@@ -585,19 +1078,124 @@ index 06836b3..915e1b6 100644
      ctx->transfer->callback = (libusb_transfer_cb_fn) pipe_transfer_callback;
      ctx->transfer->user_data = ctx;
  
-diff --git a/meson.build b/meson.build
-index 54d6dd9..936bfac 100644
---- a/meson.build
-+++ b/meson.build
-@@ -7,6 +7,6 @@ INSTALL_DIR = '/sbin/tudor'
+diff --git a/tudor-host/inc/tudor/libfprint-proto.h b/tudor-host/inc/tudor/libfprint-proto.h
+index 2de02d3..48b0394 100644
+--- a/tudor-host/inc/tudor/libfprint-proto.h
++++ b/tudor-host/inc/tudor/libfprint-proto.h
+@@ -24,6 +24,7 @@ enum ipc_msg_type {
+     IPC_MSG_ADD_RECORD,
+     IPC_MSG_DEL_RECORD,
+     IPC_MSG_CLEAR_RECORDS,
++    IPC_MSG_CLEAR_HOST_RECORDS,
  
- subdir('libtudor')
- subdir('cli')
--subdir('tudor-host')
--subdir('tudor-host-launcher')
--subdir('libfprint-tod')
-\ No newline at end of file
-+# subdir('tudor-host')             # fprintd-integration path; re-enable after CLI test
-+# subdir('tudor-host-launcher')    # fprintd-integration path; re-enable after CLI test
-+# subdir('libfprint-tod')          # needs udev.pc; re-enable after CLI test works
-\ No newline at end of file
+     IPC_MSG_ENROLL,
+     IPC_MSG_RESP_ENROLL,
+diff --git a/tudor-host/src/handler.c b/tudor-host/src/handler.c
+index 0ae1d9a..cbb70ea 100644
+--- a/tudor-host/src/handler.c
++++ b/tudor-host/src/handler.c
+@@ -217,13 +217,13 @@ static void identify_cb(tudor_async_res_t *res, bool success, struct handler_sta
+     }
+ 
+     //Check success
+-    if(!success) {
++    if(!success && !state->action.identify.retry) {
+         log_error("Identify action failed!");
+         abort();
+     }
+ 
+     //If we're retrying, start again
+-    if(!success && !state->action.verify.retry) {
++    if(!success) {
+         init_action(state);
+         if(!tudor_identify(state->dev, &state->action.identify.retry, &state->action.identify.has_match, &state->action.identify.guid, &state->action.identify.finger, &state->async_res)) {
+             log_error("Couldn't start identify action retry!");
+@@ -296,9 +296,9 @@ static inline bool handle_msg(struct handler_state *state, enum ipc_msg_type typ
+ 
+             //Add the record
+             if(!tudor_add_record(state->dev, msg->guid, msg->finger, msg->record_data, rec_size)) {
+-                //Delete the old one first
++                //Delete the old host cache entry first (never wipe on-chip vendor DB2)
+                 log_warn("Replacing old record GUID %08x... finger %d", msg->guid.PartA, msg->finger);
+-                tudor_wipe_records(state->dev, &msg->guid, msg->finger);
++                tudor_wipe_host_records(state->dev, &msg->guid, msg->finger);
+                 if(!tudor_add_record(state->dev, msg->guid, msg->finger, msg->record_data, rec_size)) {
+                     log_error("Couldn't add record!");
+                     abort();
+@@ -339,6 +339,16 @@ static inline bool handle_msg(struct handler_state *state, enum ipc_msg_type typ
+             send_ack(state->ipc_sock);
+         } break;
+ 
++        case IPC_MSG_CLEAR_HOST_RECORDS: {
++            check_in_action(state, type);
++            consume_simple_msg(state->ipc_sock, type);
++
++            int num_recs = tudor_wipe_host_records(state->dev, NULL, TUDOR_FINGER_ANY);
++            log_info("Cleared %d host cache records", num_recs);
++
++            send_ack(state->ipc_sock);
++        } break;
++
+         case IPC_MSG_ENROLL: {
+             check_in_action(state, type);
+             
+diff --git a/tudor-host/src/main.c b/tudor-host/src/main.c
+index 194a028..be4092e 100644
+--- a/tudor-host/src/main.c
++++ b/tudor-host/src/main.c
+@@ -71,6 +71,7 @@ static const struct tudor_pair_data *get_pdata_cb(const char *name) {
+         char buf[IPC_MAX_PDATA_SIZE];
+     } resp;
+     size_t pdata_sz = ipc_recv_msg(pdata_ipc_sock, &resp, IPC_MSG_RESP_LOAD_PDATA, sizeof(resp.msg), sizeof(resp), NULL) - sizeof(resp.msg);
++    if(!resp.msg.has_pdata) return NULL;
+ 
+     //Leak the pairing data buffer ¯\_(ツ)_/¯
+     struct tudor_pair_data *pdata = (struct tudor_pair_data*) malloc(sizeof(struct tudor_pair_data) + pdata_sz);
+@@ -184,8 +185,8 @@ int main() {
+     log_info("Opened USB device");
+ 
+     //Open device
+-    struct tudor_device dev;
+-    struct tudor_device_state state;
++    struct tudor_device dev = {0};
++    struct tudor_device_state state = {0};
+     if(!tudor_open(&dev, usb_dev, &state)) {
+         log_error("Couldn't open tudor device!");
+         return EXIT_FAILURE;
+@@ -194,8 +195,14 @@ int main() {
+ 
+     //Check that we have determined the sensor name
+     if(!has_sensor_name) {
+-        log_error("Failed to acquire sensor name!");
+-        return EXIT_FAILURE;
++        struct libusb_device_descriptor desc;
++        if(libusb_get_device_descriptor(libusb_get_device(usb_dev), &desc) == 0) {
++            snprintf(probe_sensor_name, IPC_SENSOR_NAME_SIZE + 1, "synaptics%04x", desc.idProduct);
++        } else {
++            strncpy(probe_sensor_name, "synaptics110", IPC_SENSOR_NAME_SIZE);
++        }
++        has_sensor_name = true;
++        log_info("Using fallback sensor name '%s'", probe_sensor_name);
+     }
+ 
+     //Send ready message
+diff --git a/tudor-host/src/sandbox.c b/tudor-host/src/sandbox.c
+index 2394843..51a1564 100644
+--- a/tudor-host/src/sandbox.c
++++ b/tudor-host/src/sandbox.c
+@@ -209,6 +209,15 @@ static void setup_seccomp() {
+     cant_fail(seccomp_rule_add(scmp_ctx, SCMP_ACT_ALLOW, SCMP_SYS(sendmsg), 0));
+     cant_fail(seccomp_rule_add(scmp_ctx, SCMP_ACT_ALLOW, SCMP_SYS(recvmsg), 0));
+ 
++    cant_fail(seccomp_rule_add(scmp_ctx, SCMP_ACT_ALLOW, SCMP_SYS(restart_syscall), 0));
++    cant_fail(seccomp_rule_add(scmp_ctx, SCMP_ACT_ALLOW, SCMP_SYS(sched_yield), 0));
++    cant_fail(seccomp_rule_add(scmp_ctx, SCMP_ACT_ALLOW, SCMP_SYS(nanosleep), 0));
++    cant_fail(seccomp_rule_add(scmp_ctx, SCMP_ACT_ALLOW, SCMP_SYS(getuid), 0));
++    cant_fail(seccomp_rule_add(scmp_ctx, SCMP_ACT_ALLOW, SCMP_SYS(geteuid), 0));
++    cant_fail(seccomp_rule_add(scmp_ctx, SCMP_ACT_ALLOW, SCMP_SYS(getgid), 0));
++    cant_fail(seccomp_rule_add(scmp_ctx, SCMP_ACT_ALLOW, SCMP_SYS(getegid), 0));
++    cant_fail(seccomp_rule_add(scmp_ctx, SCMP_ACT_ALLOW, SCMP_SYS(mremap), 0));
++
+     //Load policy
+     cant_fail(seccomp_load(scmp_ctx));
+     seccomp_release(scmp_ctx);

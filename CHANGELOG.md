@@ -5,6 +5,38 @@ Format is narrative rather than release-versioned — this is a research log.
 
 ## [unreleased]
 
+### 2026-12-07 — End-to-end `fprintd` / PAM + `06cb:00e9` support (WORKING)
+- **Added `06cb:00e9` (HP EliteBook x360 1030 G7, Synaptics FS7604)** across
+  `libfprint-tod/src/device.c`, udev rules, `scripts/syna-cli.sh` (auto-detects
+  `00e9`/`00f0`, unbuffered output), and `scripts/fetch-hp-driver.sh` (`7z`
+  support for MSCF Cabinet SFX `sp111238.exe`).
+- **Completed missing Win32 shims** required during capture & enrollment commit:
+  `GetLocalTime`, `GetSystemTime`, `QueryPerformanceFrequency`, `GetTickCount64`,
+  `CryptAcquireContextW`, and `PROV_RSA_FULL` in `CryptAcquireContextA`.
+- **Wired native vendor DB2 storage (`WbioQueryStorageInterface`):**
+  - Calls vendor `OpenDatabase` on init (`StorageContext = NULL` before `Attach`),
+    falling back to `CreateDatabase` when needed.
+  - Solves `No payload data for an enrollment` / `tudorSendAnyCommand Result = 302`
+    during identify/verify.
+  - Handles `fprintd`'s pre-enroll storage clear safely (`EraseDatabase` followed by
+    `CreateDatabase` so `StorageHandle` is restored instead of remaining `-1`), and
+    supports uncached `DeleteRecord` for `fprintd-delete`.
+- **Enabled and fixed full `tudor-host` + `tudor-host-launcher` + `libfprint-tod`:**
+  - Separated host cache clearing (`tudor_wipe_host_records` /
+    `IPC_MSG_CLEAR_HOST_RECORDS`) from on-chip deletion so `fprintd` idle orphaning
+    and `IPC_MSG_ADD_RECORD` never wipe enrolled templates from the sensor.
+  - Skipped calling vendor `StorageInterface->ClearContext` in `tudor_enroll_start`
+    (`synaFpAdapter110.dll` returns `0x8009800f` / `WINBIO_E_INVALID_DEVICE_STATE`).
+  - Fixed `identify_cb` retry check in `tudor-host/src/handler.c`, zero-initialized
+    `dev`/`state` in `tudor-host/src/main.c` with USB-PID fallback sensor name,
+    fixed `delete_acked_cb` in `libfprint-tod/src/data.c`, replaced brittle `GUsbDevice`
+    private struct offset digging with direct `/dev/bus/usb/%03u/%03u` open in
+    `libfprint-tod/src/open.c`, allowed benign Ubuntu 24.04 syscalls in seccomp,
+    and fixed udev rules install dir (`udevdir / 'rules.d'`).
+- **Verified on `06cb:00e9` (Ubuntu 24.04):** `fprintd-enroll` (multiple fingers),
+  GNOME Settings → Users → Fingerprint Login, `fprintd-verify`, reboot persistence,
+  display manager login, and `sudo` via `pam_fprintd.so` all work cleanly.
+
 ### Track 1 — USB autosuspend (SOLVED)
 - **Diagnosed:** `fprintd` enroll failed with `Corrupted message received` /
   `Ignoring device due to initialization error: unsupported firmware version`,

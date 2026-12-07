@@ -1,11 +1,8 @@
-# EliteBook 840 G8 Fingerprint on Linux (Synaptics `06cb:00f0`)
+# EliteBook Fingerprint on Linux (Synaptics `06cb:00e9` / `06cb:00f0`)
 
-Getting the **Synaptics FS7605 "PurePrint" fingerprint sensor** (`06cb:00f0`) working
-on Linux in an **HP EliteBook 840 G8** (also 845 G8), running Kubuntu / Ubuntu 26.04.
-
-This repo captures everything from that effort: a **working fix** for one real
-problem, a **~90%-complete reverse-engineering port** for the hard problem, and a
-full write-up so anyone (future me included) can continue.
+Getting the **Synaptics "PurePrint" HP 110 fingerprint sensors** (`06cb:00e9` on
+**HP EliteBook x360 1030 G7**, and `06cb:00f0` on **HP EliteBook 840/845 G8**)
+working on Linux with `fprintd`, desktop settings, lock screen, and `sudo`.
 
 ---
 
@@ -15,17 +12,17 @@ full write-up so anyone (future me included) can continue.
 |---|---|
 | **USB autosuspend fix** (sensor kept getting put to sleep) | ✅ **Working** — see [`scripts/99-fingerprint-no-autosuspend.rules`](scripts/99-fingerprint-no-autosuspend.rules) |
 | **Actual enrollment via the open `libfprint` driver** | ❌ Dead end — this firmware needs a *secure* enroll the open driver can't do (`Enrollment failed (104)` = `BMKT_OUT_OF_MEMORY`) |
-| **Running the real Windows driver via [synaTudor](https://github.com/Popax21/synaTudor)** | 🟡 **~90%** — driver loads, **pairs, brings up the TLS channel, and reads the sensor's secure DB**; blocked on a stale secure-DB record |
+| **Running the real Windows driver via [synaTudor](https://github.com/Popax21/synaTudor)** | ✅ **Working end-to-end on `06cb:00e9`** (Ubuntu 24.04: `tudor_cli`, `fprintd`, GNOME/LightDM login, and `sudo`; `06cb:00f0` ready for re-testing with vendor DB2 storage & `EraseDatabase`→`CreateDatabase` fix) |
 
 Full story: [`CHANGELOG.md`](CHANGELOG.md) · deep technical detail: [`docs/FINDINGS.md`](docs/FINDINGS.md) · credit to the projects that made this possible: [`docs/ACKNOWLEDGMENTS.md`](docs/ACKNOWLEDGMENTS.md).
 
 ---
 
-## The device
+## The devices
 
-- **Sensor:** Synaptics FS7605 Touch Fingerprint Sensor w/ PurePrint, USB `06cb:00f0`
-- **Class:** "Synaptics UWP WBDI" — a **secure / match-in-sensor** sensor (Windows Hello style), firmware **v10.1** (build `3273255`, latest on LVFS)
-- **Laptop:** HP EliteBook 840 G8 (and 845 G8), Kubuntu / Ubuntu 26.04, kernel 7.0
+- **Sensors:** Synaptics FS7604 (`06cb:00e9`, EliteBook x360 1030 G7) and FS7605 (`06cb:00f0`, EliteBook 840/845 G8)
+- **Class:** "Synaptics UWP WBDI" — a **secure / match-in-sensor** sensor (Windows Hello style), HP "110" driver (`sp111238.exe`)
+- **Tested OS:** Ubuntu 24.04 LTS (`06cb:00e9` — `fprintd` + PAM working), Ubuntu 26.04 (initial `06cb:00f0` RE track)
 
 Two independent on-sensor storage areas matter here:
 - the **bmkt** DB the open libfprint driver sees (BIOS "fingerprint reset" clears this), and
@@ -51,9 +48,17 @@ sudo udevadm control --reload-rules && sudo udevadm trigger
 This clones synaTudor at the pinned base commit, applies [`patches/synaTudor-hp110.patch`](patches),
 fetches the HP driver DLLs ([`scripts/fetch-hp-driver.sh`](scripts/fetch-hp-driver.sh)), and builds.
 
-### 3. Run the CLI test
+### 3. Install `fprintd` / `libfprint-2-tod1` integration (recommended)
 ```bash
-sudo bash scripts/syna-cli.sh      # press 'y'; menu: e=enroll i=identify q=query w=wipe
+./install-fprintd.sh
+fprintd-enroll
+fprintd-verify
+sudo pam-auth-update   # enable "Fingerprint authentication"
+```
+
+### 4. Or run the standalone CLI test
+```bash
+sudo bash scripts/syna-cli.sh      # press 'y'; menu: e=enroll i=identify q=query w=wipe s=shutdown
 ```
 
 ---
@@ -65,13 +70,14 @@ sudo bash scripts/syna-cli.sh      # press 'y'; menu: e=enroll i=identify q=quer
 ├── README.md                 # this file
 ├── CHANGELOG.md              # chronological account of the whole effort
 ├── setup.sh                  # reproduce the build from a clean checkout
+├── install-fprintd.sh        # install libtudor_tod.so, tudor-host, udev/dbus/systemd units
 ├── patches/
-│   ├── synaTudor-hp110.patch          # our port: HP "110" driver support + ~10 Win-API shims
+│   ├── synaTudor-hp110.patch          # our port: HP "110" driver support + Win-API/DB2/TOD fixes
 │   └── libfprint-synaptics-diag.patch # diagnostic patch used to prove root causes
 ├── scripts/
 │   ├── 99-fingerprint-no-autosuspend.rules   # ✅ the working autosuspend fix
 │   ├── fetch-hp-driver.sh     # download + extract the HP "110" DLLs (proprietary; not in git)
-│   ├── syna-cli.sh            # run the synaTudor CLI against 06cb:00f0
+│   ├── syna-cli.sh            # run the synaTudor CLI against 06cb:00f0 / 06cb:00e9
 │   └── fp-test.sh, fp-debug-on.sh, fp-debug-off.sh   # libfprint diagnostics
 ├── docs/
 │   ├── FINDINGS.md            # deep technical findings
@@ -84,14 +90,14 @@ sudo bash scripts/syna-cli.sh      # press 'y'; menu: e=enroll i=identify q=quer
 
 ---
 
-## Where it's blocked (the last 10%)
+## Notes on stale DB2 records (`06cb:00f0`)
 
-The HP driver runs on Linux and reaches its **own** secure-DB enumeration during
-device bring-up, where it chokes on a leftover record
-(`NumCurrentUsers=1` / `_GetCommonPropUsrObjId failed(118)`) and loops, so
-`tudor_open` never completes. That loop is **inside the closed driver blob**, and
-clearing the record needs the menu, which needs open to finish — a catch-22.
-See [`docs/FINDINGS.md`](docs/FINDINGS.md) → *The wall* and *Ways forward*.
+Previously, `tudor_open` on `06cb:00f0` could hit `_GetCommonPropUsrObjId failed(118)`
+during DB2 enumeration when vendor storage was not wired up and a stale record existed
+on-sensor. This update wires up `synaFpAdapter110.dll`'s native
+`WbioQueryStorageInterface` (`OpenDatabase`, `EraseDatabase` → `CreateDatabase`,
+`DeleteRecord`) and full `libfprint-tod` support, tested end-to-end on `06cb:00e9`
+and ready for `06cb:00f0` verification.
 
 ## Credits
 
